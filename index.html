@@ -906,7 +906,7 @@ html[data-room-style="tsuki"] #view-chat .chat-head .who::after{height:3px;filte
         <div class="hint" id="storageStatus"></div>
       </div>
       <button class="wide-btn gold" style="font-weight:600" onclick="saveAppSettings()">保存して戻る</button>
-      <div class="foot">ふかふかルーム v4.4.0 ─ つきちゃん工房＋レグ工事</div>
+      <div class="foot">ふかふかルーム v4.5.0 ─ つきちゃん工房＋レグ工事</div>
     </div>
   </section>
 </div>
@@ -921,10 +921,11 @@ html[data-room-style="tsuki"] #view-chat .chat-head .who::after{height:3px;filte
 "use strict";
 /* ════════ 定数 ════════ */
 const KEY = "fukafuka_rooms_v1";
-const APP_VERSION = "4.4.0";
-const BACKUP_FORMAT_VERSION = 2;
-const STATE_SCHEMA_VERSION = 2;
+const APP_VERSION = "4.5.0";
+const BACKUP_FORMAT_VERSION = 3;
+const STATE_SCHEMA_VERSION = 3;
 const DB_VERSION = 1;
+const INDEX_SCHEMA_VERSION = 1;
 const THEMES = {
   hojicha:     {name:"🍵 ほうじ茶ラテ", swatches:["#FBF9F4","#C9A85C","#4A4439"], meta:"#FBF9F4"},
   sakura:      {name:"🌸 さくら", swatches:["#FDF4F3","#D98A9C","#5C4046"], meta:"#FDF4F3"},
@@ -1019,8 +1020,29 @@ function defaultState(){
     stampbook: { items: [], days: {} },
     reminders: [],
     houseMemory: [],
+    memoryIndex: [],
     records: [],
     rooms: Array.from({length:7}, (_,i)=>newRoom(i))
+  };
+}
+function indexTextArray(v,max){
+  const a=Array.isArray(v)?v:String(v||"").split(/[、,\n]/);
+  return [...new Set(a.map(x=>String(x||"").trim()).filter(Boolean))].slice(0,max||12);
+}
+function normalizeIndexCard(card){
+  if(!card||typeof card!=="object") return null;
+  const now=Date.now();
+  const scope=["private","household","selected"].includes(card.scope)?card.scope:(card.shared===true?"household":"private");
+  const reviewState=["auto","reviewed","edited"].includes(card.reviewState)?card.reviewState:"auto";
+  return {
+    id:String(card.id||uid("idx")),roomId:String(card.roomId||""),sourceType:String(card.sourceType||"unknown"),sourceId:String(card.sourceId||""),
+    eventDateFrom:card.eventDateFrom?String(card.eventDateFrom):null,eventDateTo:card.eventDateTo?String(card.eventDateTo):null,
+    recordedAt:Number(card.recordedAt)||Number(card.createdAt)||now,title:String(card.title||"無題の記憶").slice(0,120),summary:String(card.summary||"").slice(0,1200),
+    topics:indexTextArray(card.topics,10),people:indexTextArray(card.people,12),keywords:indexTextArray(card.keywords,16),mood:String(card.mood||"").slice(0,80),
+    importance:Math.max(0,Math.min(5,Number(card.importance)||3)),shared:scope==="household",pinned:card.pinned===true,reviewState:reviewState,
+    generatedBy:Object.assign({provider:"unknown",model:"unknown",indexSchemaVersion:INDEX_SCHEMA_VERSION},card.generatedBy||{}),
+    supersedesId:card.supersedesId?String(card.supersedesId):null,scope:scope,visibleTo:indexTextArray(card.visibleTo,20),sourceMissing:card.sourceMissing===true,
+    createdAt:Number(card.createdAt)||now,updatedAt:Number(card.updatedAt)||Number(card.createdAt)||now
   };
 }
 function migrateStateVersions(s){
@@ -1030,6 +1052,10 @@ function migrateStateVersions(s){
       if(!Array.isArray(s.houseMemory)) s.houseMemory=[];
       (s.notes||[]).forEach(n=>{if(!["pinned","recent","archive"].includes(n.kind))n.kind=n.pinned===true?"pinned":"recent";delete n.pinned;});
       v=2; continue;
+    }
+    if(v===2){
+      if(!Array.isArray(s.memoryIndex)) s.memoryIndex=[];
+      v=3; continue;
     }
     throw new Error("対応していないデータ移行段階です："+v);
   }
@@ -1111,6 +1137,7 @@ function migrate(s){
   if(!Array.isArray(s.notes)) s.notes = [];
   if(!Array.isArray(s.emotions)) s.emotions = [];
   if(!Array.isArray(s.houseMemory)) s.houseMemory = [];
+  if(!Array.isArray(s.memoryIndex)) s.memoryIndex = [];
   migrateStateVersions(s);
   s.notes.forEach(n=>{
     if(!["pinned","recent","archive"].includes(n.kind)) n.kind=n.pinned===true?"pinned":"recent";
@@ -1126,6 +1153,7 @@ function migrate(s){
     if(m.sourceType===undefined) m.sourceType="house_memory";
     if(m.updatedAt===undefined) m.updatedAt=m.createdAt||Date.now();
   });
+  s.memoryIndex=s.memoryIndex.map(normalizeIndexCard).filter(Boolean);
   (s.rooms||[]).forEach(r=>{
     if(r.avatar===undefined) r.avatar=null;
     if(r.stamp===undefined) r.stamp=null;
@@ -1886,12 +1914,60 @@ function memoryScore(q,text){
   q.forEach(g=>{ if(b.has(g)) score++; });
   return score;
 }
+function indexCardVisibleTo(card,r){
+  if(!card||!r) return false;
+  if(card.scope==="household") return true;
+  if(card.scope==="selected") return card.roomId===r.id||(card.visibleTo||[]).includes(r.id);
+  return card.roomId===r.id;
+}
+function indexCardText(card){
+  return [card.title,card.summary,(card.topics||[]).join(" "),(card.people||[]).join(" "),(card.keywords||[]).join(" "),card.mood,card.eventDateFrom,card.eventDateTo].filter(Boolean).join("\n");
+}
+function searchIndexCards(r,q){
+  return (state.memoryIndex||[]).filter(card=>indexCardVisibleTo(card,r)).map(card=>{
+    let score=memoryScore(q,indexCardText(card));
+    if(score>0) score+=Math.min(2,Number(card.importance)||0)+(card.pinned?2:0);
+    return {card:card,score:score};
+  }).filter(x=>x.score>=3).sort((a,b)=>b.score-a.score||b.card.recordedAt-a.card.recordedAt);
+}
+function indexSource(card){
+  if(card.sourceType==="session_record"){
+    const rec=(state.records||[]).find(x=>x.id===card.sourceId); return rec?{title:rec.convoTitle||card.title,text:rec.body||"",label:"セッション記録",createdAt:rec.createdAt}:null;
+  }
+  if(card.sourceType==="diary"){
+    const d=(state.diaries||[]).find(x=>x.id===card.sourceId); return d?{title:d.convoTitle||card.title,text:d.body||"",label:"本人の日記",createdAt:d.createdAt}:null;
+  }
+  if(card.sourceType==="archived_note"){
+    const n=(state.notes||[]).find(x=>x.id===card.sourceId); return n?{title:card.title,text:n.text||"",label:"保管メモ",createdAt:n.createdAt}:null;
+  }
+  if(card.sourceType==="house_memory"){
+    const m=(state.houseMemory||[]).find(x=>x.id===card.sourceId); return m?{title:m.title||card.title,text:m.text||"",label:"家の記憶",createdAt:m.createdAt}:null;
+  }
+  if(card.sourceType==="conversation"){
+    for(const rm of state.rooms||[]){const c=(rm.convos||[]).find(x=>x.id===card.sourceId);if(c)return{title:c.title||card.title,text:convoLogText(rm,c).join("\n\n"),label:"原会話",createdAt:c.createdAt};}
+  }
+  return null;
+}
+function sourceExcerpt(text,q,maxChars){
+  text=String(text||""); const max=maxChars||520;
+  if(text.length<=max)return text;
+  let best=0,bestScore=-1;
+  for(let start=0;start<text.length;start+=Math.max(160,Math.floor(max/2))){const part=text.slice(start,start+max),score=memoryScore(q,part);if(score>bestScore){bestScore=score;best=start;}}
+  return (best>0?"…":"")+text.slice(best,best+max)+(best+max<text.length?"…":"");
+}
 function ragSnippets(r, query){
   if(!state.flags.rag) return "";
   const q = bigrams(query);
   if(q.size < 2) return "";
   const cur = convo();
   const cands = [];
+  const indexHits=searchIndexCards(r,q).slice(0,3);
+  indexHits.forEach(hit=>{
+    const card=hit.card,src=indexSource(card);
+    if(!src){card.sourceMissing=true;return;}
+    card.sourceMissing=false;
+    cands.push({s:hit.score+3,sourceType:card.sourceType,sourceId:card.sourceId,indexId:card.id,label:"索引→"+src.label+"・"+(card.title||src.title),text:(card.summary?"索引要約："+card.summary+"\n":"")+"原本抜粋："+sourceExcerpt(src.text,q,520)});
+  });
   r.convos.forEach(c=>{
     c.messages.forEach((m,idx)=>{
       if(m.role!=="user" && m.role!=="assistant") return;
@@ -1922,8 +1998,8 @@ function ragSnippets(r, query){
     if(sourceCounts[key]) continue;
     sourceCounts[key]=1; picked.push(p); if(picked.length>=4) break;
   }
-  lastMemoryTrace={roomId:r.id,query:String(query||"").slice(0,1200),sources:picked.map(p=>({sourceType:p.sourceType,sourceId:p.sourceId,label:p.label,score:p.s})),timestamp:Date.now()};
-  let out = "\n\n【過去の記録からの自動参照（関連候補）】\n以下は検索候補です。現在の会話と合わない場合や曖昧な場合は、無理に使用しないでください。";
+  lastMemoryTrace={roomId:r.id,query:String(query||"").slice(0,1200),sources:picked.map(p=>({indexId:p.indexId||null,sourceType:p.sourceType,sourceId:p.sourceId,label:p.label,score:p.s})),timestamp:Date.now()};
+  let out = "\n\n【過去の記録からの二段階参照（関連候補）】\nまず索引カードを探し、必要な候補は出典の原本まで確認しています。以下が現在の会話と合わない場合や曖昧な場合は、無理に使用しないでください。";
   picked.forEach(p=>{
     out += "\n・［"+p.label+"］"+(p.who?"（"+p.who+"）":"")+p.text;
   });
@@ -3429,6 +3505,69 @@ async function makeCarry(r, prev, next){
   sending = false; const sb2=document.getElementById("sendBtn"); if(sb2) sb2.disabled = false;
 }
 
+function indexForSource(sourceType,sourceId){return (state.memoryIndex||[]).find(x=>x.sourceType===sourceType&&x.sourceId===sourceId);}
+function parseIndexJson(reply){
+  const clean=String(reply||"").replace(/```(?:json)?/gi,"").replace(/```/g,"").trim();
+  const a=clean.indexOf("{"),b=clean.lastIndexOf("}");
+  if(a<0||b<a)throw new Error("索引JSONが見つからなかったよ");
+  return JSON.parse(clean.slice(a,b+1));
+}
+function cleanIndexDate(v){const s=String(v||"").trim();return /^\d{4}-\d{2}-\d{2}$/.test(s)?s:null;}
+const indexBusyIds=new Set();
+let indexBatchRunning=false,indexBatchStop=false;
+async function generateIndexForRecord(rec,opts){
+  opts=opts||{};
+  const existing=indexForSource("session_record",rec.id);
+  if(existing&&!opts.force)return existing;
+  if(indexBusyIds.has(rec.id))return null;
+  const r=roomById(rec.roomId); if(!r||!state.keys[r.provider]){if(opts.silent)return null;throw new Error("この住人のAPIキーが入っていないみたい");}
+  if(!ashiatoBudgetOk()){if(opts.silent)return null;throw new Error("今月の利用上限に近いので索引生成を止めたよ");}
+  indexBusyIds.add(rec.id);
+  try{
+    const sys="あなたは長期記憶の索引係です。次のセッション記録から、原本へ戻るための短い索引カードをJSONだけで作ってください。索引は正本ではなく探索用です。推測で事実を足さず、日付不明ならnullにしてください。"+
+      "\n形式：{\"title\":\"80字以内\",\"summary\":\"400字以内\",\"eventDateFrom\":\"YYYY-MM-DDまたはnull\",\"eventDateTo\":\"YYYY-MM-DDまたはnull\",\"topics\":[\"話題\"],\"people\":[\"人物\"],\"keywords\":[\"検索語\"],\"mood\":\"短い雰囲気\",\"importance\":3}"+
+      "\nimportanceは0〜5。topicsは6件以内、keywordsは10件以内。Markdownや前置きは禁止。";
+    const src="住人："+rec.roomName+"\n会話タイトル："+rec.convoTitle+"\n記録日："+new Date(rec.createdAt).toISOString()+"\n\n"+String(rec.body||"").slice(0,18000);
+    const raw=await chat(r,sys,[{role:"user",content:src,images:[]}]);
+    const j=parseIndexJson(raw),now=Date.now();
+    const card=normalizeIndexCard({
+      id:existing?existing.id:uid("idx"),roomId:rec.roomId,sourceType:"session_record",sourceId:rec.id,
+      eventDateFrom:cleanIndexDate(j.eventDateFrom),eventDateTo:cleanIndexDate(j.eventDateTo),recordedAt:rec.createdAt,
+      title:j.title||rec.convoTitle,summary:j.summary||"",topics:j.topics,people:indexTextArray([r.name,...indexTextArray(j.people,12)],12),keywords:j.keywords,mood:j.mood,
+      importance:j.importance,shared:false,pinned:existing&&existing.pinned,reviewState:"auto",
+      generatedBy:{provider:r.provider,model:modelOf(r),indexSchemaVersion:INDEX_SCHEMA_VERSION},supersedesId:null,scope:"private",visibleTo:[],sourceMissing:false,
+      createdAt:existing?existing.createdAt:now,updatedAt:now
+    });
+    if(existing){state.memoryIndex=state.memoryIndex.map(x=>x.id===existing.id?card:x);}else state.memoryIndex.push(card);
+    saveState(); return card;
+  }finally{indexBusyIds.delete(rec.id);}
+}
+async function generateOneIndex(rec){
+  if(sending){alert("いま別の文章を作っているみたい。少し待ってね。");return;}
+  sending=true;const sb=document.getElementById("sendBtn");if(sb)sb.disabled=true;
+  const prog=toast("<b>🔖 索引カードを作ってるよ…</b><span class='tx'>原本は変えず、探すための札だけ作成中。</span>",null,0);
+  try{const card=await generateIndexForRecord(rec);prog.remove();toast("<b>🔖 索引カードを置いたよ。</b><span class='tx'>"+esc(card.title)+"</span>");renderShelf();}
+  catch(e){prog.remove();alert("索引カードを作れなかった… "+(e.message||""));}
+  sending=false;if(sb)sb.disabled=false;
+}
+async function generateMissingIndexes(roomId){
+  if(indexBatchRunning||sending)return;
+  const targets=(state.records||[]).filter(rec=>(!roomId||rec.roomId===roomId)&&!indexForSource("session_record",rec.id));
+  if(!targets.length){toast("<b>🔖 未索引の記録はないよ。</b><span class='tx'>棚の札は揃ってるみたい。</span>");return;}
+  if(!confirm(targets.length+"件のセッション記録から索引カードを作るよ。記録ごとにAPIを1回使うけど、始めていい？"))return;
+  indexBatchRunning=true;indexBatchStop=false;sending=true;const sb=document.getElementById("sendBtn");if(sb)sb.disabled=true;renderShelf();
+  const prog=toast("<b>🔖 索引を作成中…</b><span class='tx' id='indexProg'>0 / "+targets.length+"</span>",null,0);let made=0;
+  try{
+    for(let i=0;i<targets.length;i++){
+      if(indexBatchStop)break;const e=document.getElementById("indexProg");if(e)e.textContent=(i+1)+" / "+targets.length+"　"+targets[i].convoTitle;
+      try{if(await generateIndexForRecord(targets[i],{silent:true}))made++;}catch(_){ }
+    }
+  }finally{
+    prog.remove();indexBatchRunning=false;sending=false;if(sb)sb.disabled=false;saveState();renderShelf();
+    toast("<b>🔖 索引作成を終えたよ。</b><span class='tx'>"+made+"件のカードを追加しました。</span>");
+  }
+}
+
 async function generateRecord(){
   const r = room(); const c = convo();
   if(!r || !c) return;
@@ -3461,8 +3600,11 @@ async function generateRecord(){
     const rec = { id: uid("rec"), roomId: r.id, convoId: c.id, roomName: r.name, convoTitle: c.title,
       body: body, createdAt: Date.now() };
     state.records.push(rec); saveState();
+    setProg("記録の索引カードを作ってるよ…");
+    let indexed=null;
+    try{indexed=await generateIndexForRecord(rec,{silent:true});}catch(_){ }
     prog.remove();
-    toast("<b>📖 記録できたよ！</b><span class='tx'>記録棚に置いておいたからね。</span>", ()=>openShelf());
+    toast("<b>📖 記録できたよ！</b><span class='tx'>記録棚に置いたよ。"+(indexed?"索引カードも一緒に作成しました。":"索引はあとから作れます。")+"</span>", ()=>openShelf());
     openShelf();
   }catch(e){
     prog.remove();
@@ -3486,6 +3628,7 @@ function recTxt(rec){
 }
 let shelfTab = "rec";
 let noteFilter = "all";
+let indexFilter = "all";
 let calendarMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
 let calendarSelected = dateKey();
 function renderShelf(){
@@ -3496,7 +3639,7 @@ function renderShelf(){
   h.textContent = "📚 記録棚" + (r ? "（"+r.name+"）" : "");
   box.appendChild(h);
   const tabs = document.createElement("div"); tabs.className = "shelftabs";
-  [["rec","📖 記録"],["dia","📔 日記"],["note","📝 メモ"],["house","🏠 家の記憶"],["emo","🫙 瓶詰め"],["rem","⏰ 予約"],["cal","🗓 カレンダー"]].forEach(([k,label])=>{
+  [["rec","📖 記録"],["index","🔖 索引"],["dia","📔 日記"],["note","📝 メモ"],["house","🏠 家の記憶"],["emo","🫙 瓶詰め"],["rem","⏰ 予約"],["cal","🗓 カレンダー"]].forEach(([k,label])=>{
     const b = el("button", label);
     if(shelfTab===k) b.className = "on";
     b.onclick = ()=>{ shelfTab = k; renderShelf(); };
@@ -3528,9 +3671,13 @@ function renderShelf(){
     items = byRoom(state.records);
     if(!items.length){ const p=el("div","まだ記録がないよ。サイドバーの「📖 セッション記録を書く」から作れるからね。"); p.className="hint"; box.appendChild(p); }
     items.forEach(rec=>{
-      addItem(rec.convoTitle, rec.roomName+"　"+dateStr(rec.createdAt), rec.body,
+      const item=addItem(rec.convoTitle, rec.roomName+"　"+dateStr(rec.createdAt), rec.body,
         ()=>{ state.records = state.records.filter(x=>x.id!==rec.id); },
         ()=>download("セッション記録_"+rec.roomName+"_"+stamp()+".txt", recTxt(rec)));
+      const btns=item.querySelector(".rbtns"),card=indexForSource("session_record",rec.id);
+      const ib=el("button",card?"🔖 索引あり":"🔖 索引を作る");ib.className="mini";ib.style.width="auto";ib.style.padding="0 8px";
+      ib.onclick=()=>{if(card){shelfTab="index";indexFilter="all";renderShelf();}else generateOneIndex(rec);};
+      btns.insertBefore(ib,btns.lastChild); 
     });
     if(items.length){
       const allb = el("button","💾 この棚をぜんぶ .txt で書き出す"); allb.className="wide-btn gold";
@@ -3540,6 +3687,29 @@ function renderShelf(){
       };
       box.appendChild(allb);
     }
+  }
+  if(shelfTab==="index"){
+    const hint=el("div","索引カードは記憶の正本ではなく、原本を探すための札だよ。削除しても元のセッション記録は残ります。");hint.className="hint";box.appendChild(hint);
+    const filters=document.createElement("div");filters.className="shelftabs";
+    [["all","すべて"],["auto","AI生成"],["reviewed","確認済み"],["edited","修正済み"],["missing","出典なし"]].forEach(([k,label])=>{const b=el("button",label);if(indexFilter===k)b.className="on";b.onclick=()=>{indexFilter=k;renderShelf();};filters.appendChild(b);});
+    box.appendChild(filters);
+    let cards=(state.memoryIndex||[]).filter(card=>!r||indexCardVisibleTo(card,r)).sort((a,b)=>(b.pinned-a.pinned)||(b.recordedAt-a.recordedAt));
+    cards.forEach(card=>{card.sourceMissing=!indexSource(card);});
+    if(indexFilter==="missing")cards=cards.filter(c=>c.sourceMissing);else if(indexFilter!=="all")cards=cards.filter(c=>c.reviewState===indexFilter);
+    const tools=document.createElement("div");tools.className="row";tools.style.margin="10px 0";
+    const batch=el("button",r?"🔖 この部屋の未索引記録を作る":"🔖 全員の未索引記録を作る");batch.className="smallbtn";batch.disabled=indexBatchRunning;batch.onclick=()=>generateMissingIndexes(r?r.id:null);tools.appendChild(batch);
+    if(indexBatchRunning){const stop=el("button","停止");stop.className="smallbtn";stop.onclick=()=>{indexBatchStop=true;};tools.appendChild(stop);}box.appendChild(tools);
+    if(!cards.length){const p=el("div","この条件の索引カードはまだないよ。セッション記録から少しずつ作れます。");p.className="hint";box.appendChild(p);}
+    cards.forEach(card=>{
+      const src=indexSource(card),status=card.sourceMissing?"⚠ 出典なし":card.reviewState==="reviewed"?"✓ 確認済み":card.reviewState==="edited"?"✎ 修正済み":"AI生成";
+      const meta=[card.summary,"",card.eventDateFrom?("出来事："+card.eventDateFrom+(card.eventDateTo&&card.eventDateTo!==card.eventDateFrom?"〜"+card.eventDateTo:"")):"出来事の日付：不明",card.topics.length?"話題："+card.topics.join("、"):"",card.people.length?"人物："+card.people.join("、"):"",card.keywords.length?"検索語："+card.keywords.join("、"):"",card.mood?"雰囲気："+card.mood:"","重要度："+card.importance+" / 5","出典："+card.sourceType+" / "+card.sourceId].filter(Boolean).join("\n");
+      const item=addItem((card.pinned?"📌 ":"")+card.title,status+"　"+dateStr(card.recordedAt),meta,()=>{state.memoryIndex=state.memoryIndex.filter(x=>x.id!==card.id);},null);
+      const btns=item.querySelector(".rbtns");
+      const pin=el("button",card.pinned?"📌":"📍");pin.className="mini";pin.title=card.pinned?"固定を外す":"固定する";pin.onclick=()=>{card.pinned=!card.pinned;card.updatedAt=Date.now();saveState();renderShelf();};btns.insertBefore(pin,btns.lastChild);
+      if(card.reviewState==="auto"){const ok=el("button","✓");ok.className="mini";ok.title="確認済みにする";ok.onclick=()=>{card.reviewState="reviewed";card.updatedAt=Date.now();saveState();renderShelf();};btns.insertBefore(ok,btns.lastChild);}
+      const edit=el("button","✎");edit.className="mini";edit.title="題名と要約を修正";edit.onclick=()=>{const title=prompt("索引カードの題名",card.title);if(title===null)return;const summary=prompt("索引カードの要約",card.summary);if(summary===null)return;card.title=String(title).slice(0,120);card.summary=String(summary).slice(0,1200);card.reviewState="edited";card.updatedAt=Date.now();saveState();renderShelf();};btns.insertBefore(edit,btns.lastChild);
+      if(src){const sb=el("button","原本");sb.className="mini";sb.style.width="auto";const pre=document.createElement("pre");pre.textContent=src.text;pre.style.display="none";item.insertBefore(pre,btns);sb.onclick=()=>{const show=pre.style.display==="none";pre.style.display=show?"block":"none";sb.textContent=show?"原本を閉じる":"原本";};btns.insertBefore(sb,btns.lastChild);}
+    });
   }
   if(shelfTab==="dia"){
     items = byRoom(state.diaries);
@@ -4327,7 +4497,7 @@ function validateImportedState(s){
     roomIds.add(r.id);
     if(!Array.isArray(r.convos)) throw new Error("会話一覧の形が違うみたい");
   });
-  ["records","diaries","notes","emotions","houseMemory"].forEach(k=>{if(!Array.isArray(s[k]))throw new Error(k+" の形が違うみたい");});
+  ["records","diaries","notes","emotions","houseMemory","memoryIndex"].forEach(k=>{if(!Array.isArray(s[k]))throw new Error(k+" の形が違うみたい");});
   return true;
 }
 async function persistImportedState(candidate){

@@ -906,7 +906,7 @@ html[data-room-style="tsuki"] #view-chat .chat-head .who::after{height:3px;filte
         <div class="hint" id="storageStatus"></div>
       </div>
       <button class="wide-btn gold" style="font-weight:600" onclick="saveAppSettings()">保存して戻る</button>
-      <div class="foot">ふかふかルーム v4.3.1 ─ つきちゃん工房＋レグ工事</div>
+      <div class="foot">ふかふかルーム v4.4.0 ─ つきちゃん工房＋レグ工事</div>
     </div>
   </section>
 </div>
@@ -921,6 +921,10 @@ html[data-room-style="tsuki"] #view-chat .chat-head .who::after{height:3px;filte
 "use strict";
 /* ════════ 定数 ════════ */
 const KEY = "fukafuka_rooms_v1";
+const APP_VERSION = "4.4.0";
+const BACKUP_FORMAT_VERSION = 2;
+const STATE_SCHEMA_VERSION = 2;
+const DB_VERSION = 1;
 const THEMES = {
   hojicha:     {name:"🍵 ほうじ茶ラテ", swatches:["#FBF9F4","#C9A85C","#4A4439"], meta:"#FBF9F4"},
   sakura:      {name:"🌸 さくら", swatches:["#FDF4F3","#D98A9C","#5C4046"], meta:"#FDF4F3"},
@@ -975,6 +979,7 @@ let sending = false;
 let pendingImages = [];
 let pendingFiles = [];
 let currentBgCss = "";
+let lastMemoryTrace = null; /* デバッグ用。保存はしない */
 
 function uid(p){ return p + Date.now() + "_" + Math.random().toString(36).slice(2,7); }
 const DEFAULT_GARDEN_ITEMS = ["花壇とじょうろ","木の椅子とメモ帳","ベンチ","ブランコ","小さな池","物干し","チェス盤","シャボン玉の道具","ピクニックシートとお菓子の籠"];
@@ -992,11 +997,13 @@ function newRoom(i){
     prompt: "", memory: "", files: [], joinGroup: false, peekGroup: false, showThink: false, noFoot: false, roomStyle: "",
     provider: "openai", model: "gpt-5.1", customModel: "",
     temp: 0.8, maxTokens: 1600, ctx: 30, diaryStyle: "whim",
+    lastChatAt: 0,
     convos: [c], activeConvo: c.id
   };
 }
 function defaultState(){
   return {
+    meta: { appVersion:APP_VERSION, stateSchemaVersion:STATE_SCHEMA_VERSION, updatedAt:Date.now() },
     userName: "", appTitle: "ふかふかルーム", userAvatar: null,
     sharedIcons: { living:null, garden:null, sketchbook:null, stampbook:null },
     keys: { openai:"", gemini:"", anthropic:"", openrouter:"" },
@@ -1011,11 +1018,27 @@ function defaultState(){
     sketchbook: { entries: [], last: 0, lastRoomId: "", queued: false, queuedReturned: false },
     stampbook: { items: [], days: {} },
     reminders: [],
+    houseMemory: [],
     records: [],
     rooms: Array.from({length:7}, (_,i)=>newRoom(i))
   };
 }
+function migrateStateVersions(s){
+  let v=Math.max(1,Number(s.meta&&s.meta.stateSchemaVersion)||1);
+  while(v<STATE_SCHEMA_VERSION){
+    if(v===1){
+      if(!Array.isArray(s.houseMemory)) s.houseMemory=[];
+      (s.notes||[]).forEach(n=>{if(!["pinned","recent","archive"].includes(n.kind))n.kind=n.pinned===true?"pinned":"recent";delete n.pinned;});
+      v=2; continue;
+    }
+    throw new Error("対応していないデータ移行段階です："+v);
+  }
+  s.meta.stateSchemaVersion=v;
+  return s;
+}
 function migrate(s){
+  if(!s || typeof s!=="object" || Array.isArray(s)) s=defaultState();
+  s.meta = Object.assign({appVersion:APP_VERSION,stateSchemaVersion:1,updatedAt:Date.now()}, s.meta||{});
   s.userAvatar = s.userAvatar || null;
   if(!s.sharedIcons || typeof s.sharedIcons!=="object" || Array.isArray(s.sharedIcons)) s.sharedIcons={};
   ["living","garden","sketchbook","stampbook"].forEach(k=>{ if(typeof s.sharedIcons[k]!=="string" || !s.sharedIcons[k]) s.sharedIcons[k]=null; });
@@ -1087,6 +1110,22 @@ function migrate(s){
   if(!Array.isArray(s.diaries)) s.diaries = [];
   if(!Array.isArray(s.notes)) s.notes = [];
   if(!Array.isArray(s.emotions)) s.emotions = [];
+  if(!Array.isArray(s.houseMemory)) s.houseMemory = [];
+  migrateStateVersions(s);
+  s.notes.forEach(n=>{
+    if(!["pinned","recent","archive"].includes(n.kind)) n.kind=n.pinned===true?"pinned":"recent";
+    n.text=String(n.text||"");
+    if(n.sourceType===undefined) n.sourceType="memo";
+    if(n.updatedAt===undefined) n.updatedAt=n.createdAt||Date.now();
+    delete n.pinned;
+  });
+  s.houseMemory.forEach(m=>{
+    m.text=String(m.text||"");
+    if(m.scope===undefined) m.scope="household";
+    if(!Array.isArray(m.visibleTo)) m.visibleTo=[];
+    if(m.sourceType===undefined) m.sourceType="house_memory";
+    if(m.updatedAt===undefined) m.updatedAt=m.createdAt||Date.now();
+  });
   (s.rooms||[]).forEach(r=>{
     if(r.avatar===undefined) r.avatar=null;
     if(r.stamp===undefined) r.stamp=null;
@@ -1130,11 +1169,19 @@ function migrate(s){
         if(!Array.isArray(m.atts)) m.atts=[];
       });
     });
+    if(!Number.isFinite(Number(r.lastChatAt))){
+      let latest=0;
+      r.convos.forEach(c=>(c.messages||[]).forEach(m=>{ if((m.role==="user"||m.role==="assistant")&&Number(m.t)>latest) latest=Number(m.t); }));
+      r.lastChatAt=latest;
+    }
   });
   s.living.messages.forEach(m=>{
     if(!Array.isArray(m.images)) m.images=[];
     if(!Array.isArray(m.atts)) m.atts=[];
   });
+  s.meta.appVersion=APP_VERSION;
+  s.meta.stateSchemaVersion=STATE_SCHEMA_VERSION;
+  s.meta.updatedAt=Date.now();
   return s;
 }
 /* ════════ 保存基盤（IndexedDB。localStorageからは自動お引越し） ════════ */
@@ -1219,6 +1266,7 @@ function saveState(){
 }
 async function _writeState(){
   _saveTimer = null;
+  if(state&&state.meta){state.meta.appVersion=APP_VERSION;state.meta.stateSchemaVersion=STATE_SCHEMA_VERSION;state.meta.updatedAt=Date.now();}
   const raw = JSON.stringify(state);
   try{
     await idbSet(KEY, raw);
@@ -1793,6 +1841,8 @@ function buildSystem(r){
   if(state.userName) s += "\n\nユーザーの名前は「" + state.userName + "」です。";
   s += carryBlock(r);
   s += notesBlock(r);
+  s += houseMemoryBlock(r);
+  s += elapsedTimeBlock(r);
   s += footprintsBlock(r);
   return s;
 }
@@ -1827,6 +1877,15 @@ function bigrams(s){
   for(let i=0;i<s.length-1;i++) set.add(s.slice(i,i+2));
   return set;
 }
+function ragQuery(r,c,userMsg){
+  const recent=(c&&c.messages||[]).filter(m=>m.role==="user"||m.role==="assistant").slice(-4).map(m=>String(m.content||"").slice(0,500));
+  return [c&&c.title||"",...recent,String(userMsg&&userMsg.content||"")].filter(Boolean).join("\n");
+}
+function memoryScore(q,text){
+  const b=bigrams(text); let score=0;
+  q.forEach(g=>{ if(b.has(g)) score++; });
+  return score;
+}
 function ragSnippets(r, query){
   if(!state.flags.rag) return "";
   const q = bigrams(query);
@@ -1837,18 +1896,36 @@ function ragSnippets(r, query){
     c.messages.forEach((m,idx)=>{
       if(m.role!=="user" && m.role!=="assistant") return;
       if(cur && c.id===cur.id && idx >= c.messages.length - r.ctx) return;
-      const b = bigrams(m.content);
-      let s = 0;
-      q.forEach(g=>{ if(b.has(g)) s++; });
-      if(s >= 3) cands.push({s:s, m:m});
+      const s=memoryScore(q,(c.title||"")+"\n"+(m.content||""));
+      if(s >= 3) cands.push({s:s, sourceType:"conversation", sourceId:c.id, label:"過去会話・"+(c.title||"無題"), text:String(m.content||"").slice(0,220), who:m.role==="user"?(state.userName||"ユーザー"):r.name});
     });
+  });
+  (state.records||[]).filter(x=>x.roomId===r.id).forEach(rec=>{
+    const text=(rec.convoTitle||"")+"\n"+(rec.body||""); const s=memoryScore(q,text);
+    if(s>=3) cands.push({s:s+1,sourceType:"session_record",sourceId:rec.id,label:"セッション記録・"+(rec.convoTitle||"無題"),text:String(rec.body||"").slice(0,260)});
+  });
+  (state.diaries||[]).filter(x=>x.roomId===r.id).forEach(d=>{
+    const text=(d.convoTitle||"")+"\n"+(d.body||""); const s=memoryScore(q,text);
+    if(s>=3) cands.push({s:s,sourceType:"diary",sourceId:d.id,label:"本人の日記",text:String(d.body||"").slice(0,240)});
+  });
+  (state.notes||[]).filter(n=>n.roomId===r.id&&n.kind==="archive").forEach(n=>{
+    const s=memoryScore(q,n.text||""); if(s>=3) cands.push({s:s,sourceType:"archived_note",sourceId:n.id,label:"保管メモ",text:String(n.text||"").slice(0,220)});
+  });
+  (state.houseMemory||[]).filter(m=>memoryVisibleTo(m,r)).forEach(m=>{
+    const s=memoryScore(q,(m.title||"")+"\n"+(m.text||"")); if(s>=3) cands.push({s:s,sourceType:"house_memory",sourceId:m.id,label:"家の記憶",text:String(m.text||"").slice(0,220)});
   });
   if(!cands.length) return "";
   cands.sort((a,b)=>b.s-a.s);
-  let out = "\n\n【過去の会話からの自動参照（関係ありそうな記憶）】";
-  cands.slice(0,4).forEach(p=>{
-    const who = p.m.role==="user" ? (state.userName||"ユーザー") : r.name;
-    out += "\n・（"+who+"）" + String(p.m.content||"").slice(0,180);
+  const picked=[]; const sourceCounts={};
+  for(const p of cands){
+    const key=p.sourceType+":"+p.sourceId;
+    if(sourceCounts[key]) continue;
+    sourceCounts[key]=1; picked.push(p); if(picked.length>=4) break;
+  }
+  lastMemoryTrace={roomId:r.id,query:String(query||"").slice(0,1200),sources:picked.map(p=>({sourceType:p.sourceType,sourceId:p.sourceId,label:p.label,score:p.s})),timestamp:Date.now()};
+  let out = "\n\n【過去の記録からの自動参照（関連候補）】\n以下は検索候補です。現在の会話と合わない場合や曖昧な場合は、無理に使用しないでください。";
+  picked.forEach(p=>{
+    out += "\n・［"+p.label+"］"+(p.who?"（"+p.who+"）":"")+p.text;
   });
   return out;
 }
@@ -2170,7 +2247,8 @@ async function runRoomReply(r, c, userMsg, retryError){
   let liveMsg = null, renderTimer = null;
   try{
     const text = userMsg.content || "";
-    const system = buildSystem(r) + ragSnippets(r, text) + reminderInstruction() + memoInstruction() + clockLine();
+    const searchText = ragQuery(r,c,userMsg);
+    const system = buildSystem(r) + ragSnippets(r, searchText) + reminderInstruction() + memoInstruction() + clockLine();
     const userIndex = c.messages.indexOf(userMsg);
     const sameContext = userIndex>=0 ? c.messages.slice(0,userIndex+1) : c.messages;
     const hist = sameContext.filter(m=>m.role==="user"||m.role==="assistant").slice(-r.ctx)
@@ -2200,6 +2278,13 @@ async function runRoomReply(r, c, userMsg, retryError){
         c.messages.push({role:"notice", content:"📝 覚え書き：「"+pm.memo.text.slice(0,40)+"」", t:Date.now()});
       }
     }
+    if(pm.house){
+      const dup = state.houseMemory.some(m=>m.text.replace(/\s+/g,"")===pm.house.text.replace(/\s+/g,""));
+      if(!dup){
+        state.houseMemory.push(pm.house);
+        c.messages.push({role:"notice", content:"🏠 家の記憶：「"+pm.house.text.slice(0,40)+"」", t:Date.now()});
+      }
+    }
     if(pr.rem && state.reminders.some(x=>!x.done && x.roomId===pr.rem.roomId && x.title===pr.rem.title && Math.abs(x.dueAt-pr.rem.dueAt) < 10*60*1000)){
       pr.rem = null; /* 同じ予約はもう預かってる */
     }
@@ -2210,6 +2295,7 @@ async function runRoomReply(r, c, userMsg, retryError){
         toast("<b>🔔 通知を許可する？</b><span class='tx'>タップすると、別タブを見ている間もブラウザ通知で声かけできるよ。</span>", askNotifPerm);
       }
     }
+    r.lastChatAt=Date.now();
   }catch(e){
     if(renderTimer){ clearTimeout(renderTimer); renderTimer=null; }
     if(liveMsg) c.messages = c.messages.filter(m=>m!==liveMsg);
@@ -2467,23 +2553,59 @@ function memoInstruction(){
     "\n・このルールは一番新しいユーザー発言に対してだけ適用すること。過去の発言でのお願いに遡って反応してはいけません。" +
     "\n・すでに【覚え書き】一覧に載っている内容を、もう一度書かないこと。" +
     "\n・長さはひとこと〜数行くらいを目安にすること。長い記録は日記の仕事です。" +
-    "\n・毎回の返信で乱発せず、本当に残したい時にだけ、そっと使うこと。";
+    "\n・毎回の返信で乱発せず、本当に残したい時にだけ、そっと使うこと。" +
+    "\nユーザーが明確に『みんなで覚えて』『家の記憶に残して』と頼んだ時だけ、個人メモではなく次の共有ブロックを使ってよいです：" +
+    "\n<<FUKAHOUSE\n{\"text\":\"家のみんなで覚えておく内容を簡潔に\"}\nFUKAHOUSE>>" +
+    "\n・個人的な会話や秘密を、あなたの判断だけで家の記憶へ共有してはいけません。";
 }
 function parseMemo(reply, r){
   const m = reply.match(/<<FUKAMEMO([\s\S]*?)FUKAMEMO>>/);
-  if(!m) return { clean: reply, memo: null };
-  const clean = reply.replace(/\n?<<FUKAMEMO[\s\S]*?FUKAMEMO>>\n?/, "").trim();
+  const h = reply.match(/<<FUKAHOUSE([\s\S]*?)FUKAHOUSE>>/);
+  const clean = reply.replace(/\n?<<FUKAMEMO[\s\S]*?FUKAMEMO>>\n?/, "").replace(/\n?<<FUKAHOUSE[\s\S]*?FUKAHOUSE>>\n?/, "").trim();
   let memo = null;
-  try{
+  let house = null;
+  if(m) try{
     const j = JSON.parse(m[1].trim());
-    if(j.text) memo = { id: uid("nt"), roomId: r.id, text: String(j.text).slice(0,300), createdAt: Date.now() };
+    if(j.text) memo = { id: uid("nt"), roomId: r.id, text: String(j.text).slice(0,300), kind:"recent", sourceType:"memo", createdAt: Date.now(), updatedAt:Date.now() };
   }catch(_){}
-  return { clean: clean, memo: memo };
+  if(h) try{
+    const j = JSON.parse(h[1].trim());
+    if(j.text) house = { id:uid("hm"), roomId:r.id, text:String(j.text).slice(0,500), scope:"household", visibleTo:[], sourceType:"house_memory", createdAt:Date.now(), updatedAt:Date.now() };
+  }catch(_){}
+  return { clean: clean, memo: memo, house:house };
 }
 function notesBlock(r){
-  const ns = (state.notes||[]).filter(n=>n.roomId===r.id).slice(-20);
-  if(!ns.length) return "";
-  return "\n\n【覚え書き（あなた自身のメモ）】\n" + ns.map(n=>"・"+n.text).join("\n");
+  const own=(state.notes||[]).filter(n=>n.roomId===r.id);
+  const pinned=own.filter(n=>n.kind==="pinned").slice(-12);
+  const recent=own.filter(n=>n.kind==="recent").slice(-12);
+  if(!pinned.length&&!recent.length) return "";
+  let out="\n\n【覚え書き（あなた自身のメモ）】";
+  if(pinned.length) out+="\n［固定メモ］\n"+pinned.map(n=>"・"+n.text).join("\n");
+  if(recent.length) out+="\n［最近メモ］\n"+recent.map(n=>"・"+n.text).join("\n");
+  return out;
+}
+function memoryVisibleTo(m,r){
+  if(!m||!r) return false;
+  if(m.scope==="private") return m.roomId===r.id;
+  if(m.scope==="selected") return Array.isArray(m.visibleTo)&&m.visibleTo.includes(r.id);
+  return m.scope==="household";
+}
+function houseMemoryBlock(r){
+  const ms=(state.houseMemory||[]).filter(m=>memoryVisibleTo(m,r)).slice(-10);
+  if(!ms.length) return "";
+  return "\n\n【家の記憶（みんなで共有していること）】\n"+ms.map(m=>"・"+m.text).join("\n");
+}
+function elapsedLabel(ms){
+  if(ms<5*60*1000) return "ほんの少し前";
+  if(ms<60*60*1000) return "約"+Math.max(1,Math.round(ms/60000))+"分前";
+  if(ms<24*60*60*1000) return "約"+Math.max(1,Math.round(ms/3600000))+"時間前";
+  if(ms<45*24*60*60*1000) return "約"+Math.max(1,Math.round(ms/86400000))+"日前";
+  return "しばらく前";
+}
+function elapsedTimeBlock(r){
+  if(!state.flags.clock||!r||!Number(r.lastChatAt)) return "";
+  const gap=Math.max(0,Date.now()-Number(r.lastChatAt));
+  return "\n\n【この部屋の時間】\nこの部屋で最後に会話したのは"+elapsedLabel(gap)+"です。経過時間は会話の空白を理解する参考情報です。寂しがる等の反応を強制せず、自然に扱ってください。";
 }
 
 /* ════════ 日記 ════════ */
@@ -3269,16 +3391,18 @@ function chunkLines(lines, maxChars){
 async function makeCarry(r, prev, next){
   if(sending){ alert("いまお返事の作成中みたい。落ち着いたらもう一度「新しい会話」からやってみてね。"); return; }
   const lines = convoLogText(r, prev);
-  if(!lines.length) return;
+  const priorCarry=String(prev.carry||"").trim();
+  if(!lines.length&&!priorCarry) return;
   sending = true; const sb=document.getElementById("sendBtn"); if(sb) sb.disabled = true;
   const prog = toast("<b>🎒 持ち越しの荷造り中…</b><span class='tx' id='carryProg'>前の会話をぎゅっとまとめてるよ。</span>", null, 0);
   const setProg = t=>{ const e=document.getElementById("carryProg"); if(e) e.textContent=t; };
-  const fmt = "次の観点を、800字以内の日本語でまとめてください：\n・話していた話題と流れ（時系列で簡潔に）\n・決めたこと・約束・宿題\n・ユーザーの様子や気持ち\n・会話の最後がどんな空気で終わったか\n見出しや前置きは書かず、要点だけを書くこと。";
+  const fmt = "次の観点を、1000字以内の日本語でまとめてください：\n・現在も続いている話題と直近の流れ\n・決めたこと・約束・宿題\n・ユーザーの様子や気持ち\n・会話の最後がどんな空気で終わったか\n・終了した細部は削り、今後も必要なことを残す\n見出しや前置きは書かず、要点だけを書くこと。";
   try{
     let body = "";
-    const full = lines.join("\n\n");
+    const previous = priorCarry ? "【これまでの持ち越し】\n"+priorCarry+"\n\n" : "";
+    const full = previous + "【今回の会話】\n" + lines.join("\n\n");
     if(full.length <= 20000){
-      const sys = "以下は「"+r.name+"」とユーザー（"+(state.userName||"ユーザー")+"）の会話ログ全文です。次の会話へ引き継ぐためのあらすじを書いてください。\n"+fmt;
+      const sys = "以下は「"+r.name+"」とユーザー（"+(state.userName||"ユーザー")+"）の、以前からの持ち越しと今回の会話です。両方を統合し、次の会話へ引き継ぐ累積型のあらすじを書いてください。古い持ち越しをそのまま足し続けず、現在も必要な内容へ整理してください。\n"+fmt;
       body = await chat(r, sys, [{role:"user", content: full, images:[]}]);
     }else{
       const chunks = chunkLines(lines, 14000);
@@ -3289,10 +3413,12 @@ async function makeCarry(r, prev, next){
         sums.push(await chat(r, sys, [{role:"user", content: chunks[i], images:[]}]));
       }
       setProg("荷物をひとつにまとめてるよ…");
-      const sys2 = "以下は同じ会話を順番に分割要約したメモです。これらを統合して、次の会話へ引き継ぐためのあらすじを書いてください。\n"+fmt;
-      body = await chat(r, sys2, [{role:"user", content: sums.map((s,i)=>"◆分割要約 "+(i+1)+"\n"+s).join("\n\n"), images:[]}]);
+      const sys2 = "以下は、これまでの持ち越しと今回の会話の分割要約です。これらを統合して、次の会話へ引き継ぐ累積型のあらすじを書いてください。古い内容は現在も必要なものだけ残してください。\n"+fmt;
+      const carryPart=priorCarry?"◆これまでの持ち越し\n"+priorCarry+"\n\n":"";
+      body = await chat(r, sys2, [{role:"user", content: carryPart+sums.map((s,i)=>"◆今回の分割要約 "+(i+1)+"\n"+s).join("\n\n"), images:[]}]);
     }
     next.carry = (body||"").trim();
+    next.carryUpdatedAt=Date.now();
     saveState();
     prog.remove();
     toast("<b>🎒 持ち越し、詰めたよ。</b><span class='tx'>この会話のあいだ、そっと憶えてるからね。</span>");
@@ -3359,6 +3485,7 @@ function recTxt(rec){
   return "■ セッション記録（"+rec.roomName+"／"+rec.convoTitle+"）　"+dateStr(rec.createdAt)+"\n\n"+rec.body+"\n";
 }
 let shelfTab = "rec";
+let noteFilter = "all";
 let calendarMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
 let calendarSelected = dateKey();
 function renderShelf(){
@@ -3369,7 +3496,7 @@ function renderShelf(){
   h.textContent = "📚 記録棚" + (r ? "（"+r.name+"）" : "");
   box.appendChild(h);
   const tabs = document.createElement("div"); tabs.className = "shelftabs";
-  [["rec","📖 記録"],["dia","📔 日記"],["note","📝 メモ"],["emo","🫙 瓶詰め"],["rem","⏰ 予約"],["cal","🗓 カレンダー"]].forEach(([k,label])=>{
+  [["rec","📖 記録"],["dia","📔 日記"],["note","📝 メモ"],["house","🏠 家の記憶"],["emo","🫙 瓶詰め"],["rem","⏰ 予約"],["cal","🗓 カレンダー"]].forEach(([k,label])=>{
     const b = el("button", label);
     if(shelfTab===k) b.className = "on";
     b.onclick = ()=>{ shelfTab = k; renderShelf(); };
@@ -3432,24 +3559,53 @@ function renderShelf(){
     }
   }
   if(shelfTab==="note"){
-    items = byRoom(state.notes);
-    const hint = el("div","覚え書きは、次の会話からAIちゃんにこっそり渡されるよ。会話の中で「覚えておいて」って言っても増やせるからね。");
+    const allNotes=byRoom(state.notes);
+    const hint = el("div","固定メモは毎回、最近メモは新しいものだけAIちゃんへ渡すよ。保管メモは普段は送らず、必要な時に検索するからね。");
     hint.className = "hint"; box.appendChild(hint);
+    const filters=document.createElement("div"); filters.className="shelftabs";
+    [["all","すべて"],["pinned","📌 固定"],["recent","👜 最近"],["archive","📦 保管"]].forEach(([k,label])=>{
+      const b=el("button",label); if(noteFilter===k)b.className="on"; b.onclick=()=>{noteFilter=k;renderShelf();}; filters.appendChild(b);
+    });
+    box.appendChild(filters);
+    items=noteFilter==="all"?allNotes:allNotes.filter(n=>n.kind===noteFilter);
+    const kindLabel={pinned:"📌 固定メモ",recent:"👜 最近メモ",archive:"📦 保管メモ"};
     items.forEach(n=>{
-      addItem("", dateStr(n.createdAt), n.text, ()=>{ state.notes = state.notes.filter(x=>x.id!==n.id); }, null);
+      const item=addItem(kindLabel[n.kind]||"👜 最近メモ", dateStr(n.createdAt), n.text, ()=>{ state.notes = state.notes.filter(x=>x.id!==n.id); }, null);
+      const btns=item.querySelector(".rbtns");
+      [["pinned","📌"],["recent","👜"],["archive","📦"]].forEach(([kind,label])=>{
+        if(n.kind===kind)return;
+        const b=el("button",label); b.className="mini"; b.title=kindLabel[kind]+"へ移す";
+        b.onclick=()=>{n.kind=kind;n.updatedAt=Date.now();saveState();renderShelf();}; btns.insertBefore(b,btns.lastChild);
+      });
     });
     if(r){
       const row = document.createElement("div"); row.className="row"; row.style.marginTop="8px";
       const inp = document.createElement("input"); inp.placeholder = "手書きで覚え書きを追加…"; inp.style.flex="1";
+      const sel=document.createElement("select");
+      [["recent","最近"],["pinned","固定"],["archive","保管"]].forEach(([v,t])=>{const o=document.createElement("option");o.value=v;o.textContent=t;sel.appendChild(o);});
       const ab = el("button","追加"); ab.className="smallbtn";
       ab.onclick = ()=>{
         const t = inp.value.trim(); if(!t) return;
-        state.notes.push({id:uid("nt"), roomId:r.id, text:t.slice(0,300), createdAt:Date.now()});
+        state.notes.push({id:uid("nt"), roomId:r.id, text:t.slice(0,300), kind:sel.value, sourceType:"memo", createdAt:Date.now(), updatedAt:Date.now()});
         saveState(); renderShelf();
       };
-      row.append(inp, ab);
+      row.append(inp, sel, ab);
       box.appendChild(row);
     }
+  }
+  if(shelfTab==="house"){
+    items=(state.houseMemory||[]).slice().sort((a,b)=>b.createdAt-a.createdAt);
+    const hint=el("div","家の記憶は七人で共有する小さな思い出棚。個人的な会話は、本人のメモや記録へ置いてね。"); hint.className="hint"; box.appendChild(hint);
+    if(!items.length){const p=el("div","まだ家の記憶はないよ。みんなで覚えておきたいことができたら、ここへ置こうね。");p.className="hint";box.appendChild(p);}
+    items.forEach(m=>{
+      const src=roomById(m.roomId); addItem(m.title||"家の記憶",(src?src.name+"から　":"")+dateStr(m.createdAt),m.text,
+        ()=>{state.houseMemory=state.houseMemory.filter(x=>x.id!==m.id);},null);
+    });
+    const row=document.createElement("div"); row.className="row"; row.style.marginTop="8px";
+    const inp=document.createElement("input"); inp.placeholder="みんなで覚えておくこと…"; inp.style.flex="1";
+    const ab=el("button","追加"); ab.className="smallbtn";
+    ab.onclick=()=>{const t=inp.value.trim();if(!t)return;state.houseMemory.push({id:uid("hm"),roomId:r?r.id:"",text:t.slice(0,500),scope:"household",visibleTo:[],sourceType:"house_memory",createdAt:Date.now(),updatedAt:Date.now()});saveState();renderShelf();};
+    row.append(inp,ab);box.appendChild(row);
   }
   if(shelfTab==="emo"){
     items = byRoom(state.emotions);
@@ -4159,21 +4315,42 @@ function uiLabels(){
 function exportJson(){
   const copy = JSON.parse(JSON.stringify(state));
   copy.keys = {openai:"", gemini:"", anthropic:"", openrouter:""};
-  download("fukafuka_backup_"+stamp()+".json", JSON.stringify(copy), "application/json");
+  const backup={formatVersion:BACKUP_FORMAT_VERSION,appVersion:APP_VERSION,dbVersion:DB_VERSION,exportedAt:new Date().toISOString(),state:copy};
+  download("fukafuka_backup_v"+BACKUP_FORMAT_VERSION+"_"+stamp()+".json", JSON.stringify(backup), "application/json");
+}
+function validateImportedState(s){
+  if(!s||typeof s!=="object"||!Array.isArray(s.rooms)) throw new Error("お部屋の情報が見つからないよ");
+  const roomIds=new Set();
+  s.rooms.forEach(r=>{
+    if(!r||typeof r!=="object"||!r.id) throw new Error("お部屋のIDが壊れているみたい");
+    if(roomIds.has(r.id)) throw new Error("同じお部屋IDが重なっているみたい");
+    roomIds.add(r.id);
+    if(!Array.isArray(r.convos)) throw new Error("会話一覧の形が違うみたい");
+  });
+  ["records","diaries","notes","emotions","houseMemory"].forEach(k=>{if(!Array.isArray(s[k]))throw new Error(k+" の形が違うみたい");});
+  return true;
+}
+async function persistImportedState(candidate){
+  const raw=JSON.stringify(candidate);
+  try{await idbSet(KEY,raw);return;}
+  catch(e){try{localStorage.setItem(KEY,raw);return;}catch(e2){throw new Error("新しいデータを安全に保存できなかったよ。今のお部屋は変更していません");}}
 }
 function importJson(ev){
   const file = ev.target.files[0]; if(!file) return;
   const reader = new FileReader();
-  reader.onload = ()=>{
+  reader.onload = async ()=>{
     try{
       const data = JSON.parse(reader.result);
-      if(!data || !Array.isArray(data.rooms)) throw new Error("形式がちがうみたい");
-      if(!confirm("いまのお部屋と会話を、このバックアップの内容に置き換えるよ。いい？")) return;
+      if(data&&data.formatVersion&&Number(data.formatVersion)>BACKUP_FORMAT_VERSION) throw new Error("このバックアップは、もっと新しい版で作られているみたい");
+      const rawState=data&&data.state?data.state:data;
+      const candidate=migrate(JSON.parse(JSON.stringify(rawState)));
+      validateImportedState(candidate);
+      if(!confirm("ファイルの確認ができたよ。いまのお部屋と会話を、このバックアップの内容に置き換えるね。いい？")) return;
       const keys = state.keys;
-      state = migrate(data);
-      const hasKeys = state.keys.openai||state.keys.gemini||state.keys.anthropic||state.keys.openrouter;
-      if(!hasKeys) state.keys = keys;
-      saveState(); goHome();
+      const hasKeys = candidate.keys.openai||candidate.keys.gemini||candidate.keys.anthropic||candidate.keys.openrouter;
+      if(!hasKeys) candidate.keys = keys;
+      await persistImportedState(candidate);
+      state = candidate; saveState(); goHome();
       alert("読み込み完了！おかえり。");
     }catch(e){ alert("読み込めなかった…："+e.message); }
   };

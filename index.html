@@ -906,7 +906,7 @@ html[data-room-style="tsuki"] #view-chat .chat-head .who::after{height:3px;filte
         <div class="hint" id="storageStatus"></div>
       </div>
       <button class="wide-btn gold" style="font-weight:600" onclick="saveAppSettings()">保存して戻る</button>
-      <div class="foot">ふかふかルーム v4.5.0 ─ つきちゃん工房＋レグ工事</div>
+      <div class="foot">ふかふかルーム v4.6.0 ─ つきちゃん工房＋レグ工事</div>
     </div>
   </section>
 </div>
@@ -921,10 +921,10 @@ html[data-room-style="tsuki"] #view-chat .chat-head .who::after{height:3px;filte
 "use strict";
 /* ════════ 定数 ════════ */
 const KEY = "fukafuka_rooms_v1";
-const APP_VERSION = "4.5.0";
-const BACKUP_FORMAT_VERSION = 3;
-const STATE_SCHEMA_VERSION = 3;
-const DB_VERSION = 1;
+const APP_VERSION = "4.6.0";
+const BACKUP_FORMAT_VERSION = 4;
+const STATE_SCHEMA_VERSION = 4;
+const DB_VERSION = 2;
 const INDEX_SCHEMA_VERSION = 1;
 const THEMES = {
   hojicha:     {name:"🍵 ほうじ茶ラテ", swatches:["#FBF9F4","#C9A85C","#4A4439"], meta:"#FBF9F4"},
@@ -981,6 +981,8 @@ let pendingImages = [];
 let pendingFiles = [];
 let currentBgCss = "";
 let lastMemoryTrace = null; /* デバッグ用。保存はしない */
+let documentsCache = [];
+let chunksCache = [];
 
 function uid(p){ return p + Date.now() + "_" + Math.random().toString(36).slice(2,7); }
 const DEFAULT_GARDEN_ITEMS = ["花壇とじょうろ","木の椅子とメモ帳","ベンチ","ブランコ","小さな池","物干し","チェス盤","シャボン玉の道具","ピクニックシートとお菓子の籠"];
@@ -1057,6 +1059,11 @@ function migrateStateVersions(s){
       if(!Array.isArray(s.memoryIndex)) s.memoryIndex=[];
       v=3; continue;
     }
+    if(v===3){
+      if(!Array.isArray(s.reminders)) s.reminders=[];
+      s.reminders.forEach(rem=>{if(!rem.kind)rem.kind="reminder";});
+      v=4; continue;
+    }
     throw new Error("対応していないデータ移行段階です："+v);
   }
   s.meta.stateSchemaVersion=v;
@@ -1131,6 +1138,7 @@ function migrate(s){
   s.reminders.forEach(rem=>{
     if(rem.notified===undefined) rem.notified = !!rem.done;
     if(rem.dismissed===undefined) rem.dismissed = false;
+    if(!rem.kind) rem.kind = "reminder";
   });
   if(!Array.isArray(s.records)) s.records = [];
   if(!Array.isArray(s.diaries)) s.diaries = [];
@@ -1215,32 +1223,68 @@ function migrate(s){
 /* ════════ 保存基盤（IndexedDB。localStorageからは自動お引越し） ════════ */
 const DB_NAME = "fukafuka_rooms_db";
 const DB_STORE = "kv";
+const DB_STORES = ["kv","documents","memory_index","chunks"];
 let _db = null;
+let _dbUpgradedFrom = null;
 function idbOpen(){
   return new Promise((res, rej)=>{
     if(_db) return res(_db);
     if(!window.indexedDB) return rej(new Error("IndexedDBが使えない環境みたい"));
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = ()=>{ req.result.createObjectStore(DB_STORE); };
-    req.onsuccess = ()=>{ _db = req.result; res(_db); };
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = ev=>{_dbUpgradedFrom=ev.oldVersion;DB_STORES.forEach(name=>{if(!req.result.objectStoreNames.contains(name))req.result.createObjectStore(name);}); };
+    req.onsuccess = ()=>{ _db = req.result;_db.onversionchange=()=>{_db.close();_db=null;};res(_db); };
+    req.onblocked = ()=>rej(new Error("別のタブで古いふかふかルームが開いています。そちらを閉じてから、もう一度開いてね"));
     req.onerror = ()=>rej(req.error || new Error("DBが開けなかった"));
   });
 }
-function idbGet(key){
+function idbGet(key, storeName){
   return idbOpen().then(db=>new Promise((res, rej)=>{
-    const rq = db.transaction(DB_STORE, "readonly").objectStore(DB_STORE).get(key);
+    const store=storeName||DB_STORE;
+    const rq = db.transaction(store, "readonly").objectStore(store).get(key);
     rq.onsuccess = ()=>res(rq.result);
     rq.onerror = ()=>rej(rq.error);
   }));
 }
-function idbSet(key, val){
+function idbSet(key, val, storeName){
   return idbOpen().then(db=>new Promise((res, rej)=>{
-    const tx = db.transaction(DB_STORE, "readwrite");
-    tx.objectStore(DB_STORE).put(val, key);
+    const store=storeName||DB_STORE;
+    const tx = db.transaction(store, "readwrite");
+    tx.objectStore(store).put(val, key);
     tx.oncomplete = ()=>res();
     tx.onerror = ()=>rej(tx.error);
     tx.onabort = ()=>rej(tx.error || new Error("保存が中断された"));
   }));
+}
+function idbDelete(key,storeName){
+  return idbOpen().then(db=>new Promise((res,rej)=>{
+    const tx=db.transaction(storeName,"readwrite");tx.objectStore(storeName).delete(key);
+    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error||new Error("削除が中断された"));
+  }));
+}
+function idbGetAll(storeName){
+  return idbOpen().then(db=>new Promise((res,rej)=>{
+    const rq=db.transaction(storeName,"readonly").objectStore(storeName).getAll();
+    rq.onsuccess=()=>res(rq.result||[]);rq.onerror=()=>rej(rq.error);
+  }));
+}
+function idbReplaceStore(storeName,items){
+  return idbOpen().then(db=>new Promise((res,rej)=>{
+    const tx=db.transaction(storeName,"readwrite"),store=tx.objectStore(storeName);store.clear();
+    (items||[]).forEach(item=>{if(item&&item.id)store.put(item,item.id);});
+    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error||new Error(storeName+" の保存が中断された"));
+  }));
+}
+async function hydrateArchiveStores(){
+  try{
+    const storedIndex=await idbGetAll("memory_index");
+    if(storedIndex.length){
+      const merged=new Map((state.memoryIndex||[]).map(x=>[x.id,normalizeIndexCard(x)]));
+      storedIndex.forEach(x=>{const n=normalizeIndexCard(x),old=merged.get(x.id);if(!old||Number(n.updatedAt)>=Number(old.updatedAt))merged.set(x.id,n);});
+      state.memoryIndex=[...merged.values()].filter(Boolean);
+    }else if((state.memoryIndex||[]).length){ await idbReplaceStore("memory_index",state.memoryIndex); }
+    documentsCache=await idbGetAll("documents");
+    chunksCache=await idbGetAll("chunks");
+  }catch(e){ console.warn("地下書庫を開けませんでした",e); }
 }
 
 async function loadState(){
@@ -1260,6 +1304,13 @@ async function loadState(){
   }catch(e){
     persistent = false;
     state = migrate(defaultState());
+  }
+  if(raw&&_dbUpgradedFrom===1){
+    try{
+      const before=JSON.parse(raw);before.keys={openai:"",gemini:"",anthropic:"",openrouter:""};
+      const backup={formatVersion:3,appVersion:"4.5.0",dbVersion:1,exportedAt:new Date().toISOString(),state:before};
+      download("ふかふかルーム_DB移行前_v4.5.0_"+new Date().toISOString().slice(0,10).replace(/-/g,"")+".json",JSON.stringify(backup),"application/json");
+    }catch(e){console.warn("DB移行前バックアップを書き出せませんでした",e);}
   }
   /* 旧居（localStorage）から新居（IndexedDB）へのお引越し */
   if(fromLocal && state){
@@ -1285,6 +1336,7 @@ async function loadState(){
     catch(e2){ persistent = false; }
   }
   if(!persistent) document.getElementById("storageBanner").classList.add("show");
+  await hydrateArchiveStores();
 }
 
 let _saveTimer = null;
@@ -1298,6 +1350,7 @@ async function _writeState(){
   const raw = JSON.stringify(state);
   try{
     await idbSet(KEY, raw);
+    await idbReplaceStore("memory_index",state.memoryIndex||[]);
   }catch(e){
     /* IndexedDBがだめならlocalStorageに退避 */
     try{ localStorage.setItem(KEY, raw); }
@@ -1860,7 +1913,7 @@ function renderPending(){
 }
 
 /* ════════ プロンプト組み立て ════════ */
-function buildSystem(r){
+function buildSystem(r, allowAction){
   let s = r.prompt || "あなたは優しい会話パートナーです。";
   if(r.memory) s += "\n\n【メモリ（大切な記憶）】\n" + r.memory;
   (r.files||[]).forEach(f=>{
@@ -1872,6 +1925,7 @@ function buildSystem(r){
   s += houseMemoryBlock(r);
   s += elapsedTimeBlock(r);
   s += footprintsBlock(r);
+  if(allowAction!==false){s += recentDiaryIndexBlock(r);s += diaryActionInstruction();}
   return s;
 }
 function carryBlock(r){
@@ -1946,6 +2000,9 @@ function indexSource(card){
   if(card.sourceType==="conversation"){
     for(const rm of state.rooms||[]){const c=(rm.convos||[]).find(x=>x.id===card.sourceId);if(c)return{title:c.title||card.title,text:convoLogText(rm,c).join("\n\n"),label:"原会話",createdAt:c.createdAt};}
   }
+  if(card.sourceType==="document"){
+    const d=(documentsCache||[]).find(x=>x.id===card.sourceId);return d?{title:d.title||card.title,text:d.body||"",label:"原本棚",createdAt:d.createdAt||d.importedAt}:null;
+  }
   return null;
 }
 function sourceExcerpt(text,q,maxChars){
@@ -1990,6 +2047,11 @@ function ragSnippets(r, query){
   (state.houseMemory||[]).filter(m=>memoryVisibleTo(m,r)).forEach(m=>{
     const s=memoryScore(q,(m.title||"")+"\n"+(m.text||"")); if(s>=3) cands.push({s:s,sourceType:"house_memory",sourceId:m.id,label:"家の記憶",text:String(m.text||"").slice(0,220)});
   });
+  (chunksCache||[]).forEach(ch=>{
+    const doc=(documentsCache||[]).find(d=>d.id===ch.documentId);if(!doc||doc.roomId&&doc.roomId!==r.id)return;
+    const s=memoryScore(q,(ch.keywords||[]).join(" ")+"\n"+(ch.text||""));
+    if(s>=3)cands.push({s:s+1,sourceType:"document",sourceId:doc.id,label:"原本棚・"+(doc.title||"無題"),text:sourceExcerpt(ch.text,q,520)});
+  });
   if(!cands.length) return "";
   cands.sort((a,b)=>b.s-a.s);
   const picked=[]; const sourceCounts={};
@@ -2032,6 +2094,15 @@ function mergeRoles(msgs){
   });
   if(out.length && out[0].role!=="user") out.unshift({role:"user", content:"（会話の続きです）", images:[]});
   return out;
+}
+function elapsedPrefix(prev,current){
+  if(!state.flags.clock||!prev||!current||!Number(prev.t)||!Number(current.t))return "";
+  const gap=Number(current.t)-Number(prev.t);if(gap<5*60*1000)return "";
+  return "［前の発言から"+elapsedLabel(gap).replace(/前$/,'')+"］\n";
+}
+function apiHistoryWithElapsed(messages){
+  let prev=null;
+  return (messages||[]).map(m=>{const out={role:m.role,content:elapsedPrefix(prev,m)+contentOf(m),images:m.images||[]};prev=m;return out;});
 }
 let lastThink = "";
 async function chat(r, system, msgs, onDelta, opts){
@@ -2327,20 +2398,35 @@ async function runRoomReply(r, c, userMsg, retryError){
     const system = buildSystem(r) + ragSnippets(r, searchText) + reminderInstruction() + memoInstruction() + clockLine();
     const userIndex = c.messages.indexOf(userMsg);
     const sameContext = userIndex>=0 ? c.messages.slice(0,userIndex+1) : c.messages;
-    const hist = sameContext.filter(m=>m.role==="user"||m.role==="assistant").slice(-r.ctx)
-      .map(m=>({role:m.role, content:contentOf(m), images:m.images||[]}));
+    const histSource=sameContext.filter(m=>m.role==="user"||m.role==="assistant").slice(-r.ctx);
+    const hist = apiHistoryWithElapsed(histSource);
     const onDelta = !r.stream ? null : (full, think)=>{
       if(!liveMsg){
         liveMsg = {role:"assistant", content:"", images:[], atts:[], t:Date.now()};
         c.messages.push(liveMsg);
         typingName = "";
       }
-      liveMsg.content = full;
+      liveMsg.content = safeActionStreamText(full);
       if(r.showThink && think) liveMsg.think = think;
       if(!renderTimer){ renderTimer = setTimeout(()=>{ renderTimer=null; renderMsgs(); }, 120); }
     };
-    const reply = await chat(r, system, hist, onDelta, {think: !!r.showThink});
+    let reply = await chat(r, system, hist, onDelta, {think: !!r.showThink});
     if(renderTimer){ clearTimeout(renderTimer); renderTimer=null; }
+    const parsedAction=parseFukaAction(reply);
+    reply=parsedAction.clean;
+    if(parsedAction.action){
+      const d=openedDiaryFor(r,parsedAction.action.sourceId);
+      const notice=actionNotice("open_diary",d.id,"📔 "+dateKey(d.createdAt)+"の日記を開いた");
+      if(liveMsg){const at=c.messages.indexOf(liveMsg);c.messages.splice(at<0?c.messages.length:at,0,notice);liveMsg.content="";}
+      else c.messages.push(notice);
+      typingName=r.name;renderMsgs();
+      const followSystem=buildSystem(r,false)+ragSnippets(r,searchText)+reminderInstruction()+memoInstruction()+clockLine()+
+        "\n\n以下はあなたが今、自分で開いた日記です。現在の会話と関係する部分だけ利用してください。内容が合わない場合は無理に使わないでください。この再回答では別の日記や別actionを要求しないでください。";
+      const followHist=hist.concat([{role:"assistant",content:reply||"（日記を確認します）",images:[]},{role:"user",content:"【開いた日記："+dateKey(d.createdAt)+"】\n"+d.body,images:[]}]);
+      reply=await chat(r,followSystem,followHist,null,{think:!!r.showThink});
+      reply=parseFukaAction(reply).clean;
+      typingName="";
+    }
     const pr = parseReminder(reply, r, c);
     const pm = parseMemo(pr.clean, r);
     const thinkTxt = (r.showThink && lastThink) ? lastThink.trim() : "";
@@ -2351,22 +2437,23 @@ async function runRoomReply(r, c, userMsg, retryError){
       const dup = state.notes.some(n=>n.roomId===r.id && n.text.replace(/\s+/g,"")===pm.memo.text.replace(/\s+/g,""));
       if(!dup){
         state.notes.push(pm.memo);
-        c.messages.push({role:"notice", content:"📝 覚え書き：「"+pm.memo.text.slice(0,40)+"」", t:Date.now()});
+        c.messages.push(makeActionNotice("save_memo","memo",pm.memo.id,"📝 覚え書き：「"+pm.memo.text.slice(0,40)+"」"));
       }
     }
     if(pm.house){
       const dup = state.houseMemory.some(m=>m.text.replace(/\s+/g,"")===pm.house.text.replace(/\s+/g,""));
       if(!dup){
         state.houseMemory.push(pm.house);
-        c.messages.push({role:"notice", content:"🏠 家の記憶：「"+pm.house.text.slice(0,40)+"」", t:Date.now()});
+        c.messages.push(makeActionNotice("save_house_memory","house_memory",pm.house.id,"🏠 家の記憶：「"+pm.house.text.slice(0,40)+"」"));
       }
     }
     if(pr.rem && state.reminders.some(x=>!x.done && x.roomId===pr.rem.roomId && x.title===pr.rem.title && Math.abs(x.dueAt-pr.rem.dueAt) < 10*60*1000)){
       pr.rem = null; /* 同じ予約はもう預かってる */
     }
     if(pr.rem){
+      pr.rem.kind="reminder";
       state.reminders.push(pr.rem);
-      c.messages.push({role:"notice", content:"⏰ 声かけ予約：「"+pr.rem.title+"」 "+remWhen(pr.rem.dueAt), t:Date.now()});
+      c.messages.push(makeActionNotice("schedule_reminder","reminder",pr.rem.id,"⏰ 声かけ予約：「"+pr.rem.title+"」 "+remWhen(pr.rem.dueAt),{dueAt:pr.rem.dueAt}));
       if("Notification" in window && Notification.permission==="default"){
         toast("<b>🔔 通知を許可する？</b><span class='tx'>タップすると、別タブを見ている間もブラウザ通知で声かけできるよ。</span>", askNotifPerm);
       }
@@ -2421,7 +2508,7 @@ async function sendMessage(){
 }
 function groupSystem(r){
   const names = participants().map(p=>p.name).join("、");
-  return buildSystem(r) +
+  return buildSystem(r,false) +
     "\n\n【リビング（グループチャット）】" +
     "\nいまは共有スペース「リビング」で、ユーザーと複数の住人（" + names + "）が一緒に話しています。" +
     "\nあなたは「" + r.name + "」です。他の参加者の発言は「名前：内容」の形で届きます。" +
@@ -2684,6 +2771,38 @@ function elapsedTimeBlock(r){
   return "\n\n【この部屋の時間】\nこの部屋で最後に会話したのは"+elapsedLabel(gap)+"です。経過時間は会話の空白を理解する参考情報です。寂しがる等の反応を強制せず、自然に扱ってください。";
 }
 
+function recentDiaryIndexBlock(r){
+  const ds=(state.diaries||[]).filter(d=>d.roomId===r.id).sort((a,b)=>b.createdAt-a.createdAt).slice(0,20);
+  if(!ds.length)return "";
+  return "\n\n【最近の日記目次】\nこれは本文ではなく、自分の日記へ戻るための軽い目次です。必要な時だけIDを選んで開いてください。\n"+
+    ds.map(d=>"・ID:"+d.id+" / "+dateKey(d.createdAt)+" / "+String(d.convoTitle||"日記").slice(0,60)+" / "+String(d.body||"").replace(/\s+/g," ").slice(0,80)).join("\n");
+}
+function diaryActionInstruction(){
+  return "\n\n【日記を自分で開く方法】\n最近の日記目次の本文を、現在の返答に本当に必要だとあなた自身が判断した場合だけ、返答の末尾に次の機械処理ブロックを1つ付けてください。通常は付けません。\n<<FUKAACTION\n{\"type\":\"open_diary\",\"sourceId\":\"日記ID\"}\nFUKAACTION>>\n存在するIDだけを使い、JSONの説明はしないでください。";
+}
+function parseFukaAction(reply){
+  const raw=String(reply||""),re=/\n?<<FUKAACTION\s*([\s\S]*?)\s*FUKAACTION>>\n?/;
+  const m=raw.match(re);let action=null;
+  if(m){try{const j=JSON.parse(m[1].trim());if(j&&j.type==="open_diary"&&typeof j.sourceId==="string")action={type:"open_diary",sourceId:j.sourceId};}catch(_){}}
+  return {clean:raw.replace(re,"").trim(),action:action};
+}
+function safeActionStreamText(full){
+  const marker="<<FUKAACTION";let cut=String(full||"").indexOf(marker);
+  if(cut<0){for(let i=1;i<marker.length;i++){if(String(full||"").endsWith(marker.slice(0,i))){cut=String(full||"").length-i;break;}}}
+  return cut<0?String(full||""):String(full||"").slice(0,cut).trimEnd();
+}
+function actionNotice(type,sourceId,label){
+  return makeActionNotice(type,"diary",sourceId,label);
+}
+function makeActionNotice(type,sourceType,sourceId,label,resultMeta){
+  return {id:uid("act"),role:"notice",noticeKind:"action",actionType:type,actionId:uid("action"),sourceType:sourceType||"",sourceId:sourceId||"",resultMeta:resultMeta||null,content:label,t:Date.now()};
+}
+function openedDiaryFor(r,sourceId){
+  const d=(state.diaries||[]).find(x=>x.id===sourceId&&x.roomId===r.id);
+  if(!d)throw new Error("開こうとした日記が見つからなかったよ");
+  return d;
+}
+
 /* ════════ 日記 ════════ */
 async function generateDiary(targetRoomId, targetDate){
   const r = targetRoomId ? roomById(targetRoomId) : room();
@@ -2705,10 +2824,12 @@ async function generateDiary(targetRoomId, targetDate){
       "\n・日記の本文だけを書くこと（前置きや見出しは不要）。" + quietClockLine();
     const body = await chat(r, sys, [{role:"user", content: full, images:[]}]);
     const createdAt=targetDate ? dayBounds(targetDate)[0]+12*60*60*1000 : Date.now();
-    state.diaries.push({ id: uid("dia"), roomId: r.id, roomName: r.name, convoTitle: targetDate?(targetDate+" の会話"):c.title, body: body.trim(), createdAt: createdAt });
+    const diary={ id: uid("dia"), roomId: r.id, roomName: r.name, convoTitle: targetDate?(targetDate+" の会話"):c.title, body: body.trim(), createdAt: createdAt };
+    state.diaries.push(diary);
     saveState();
+    let indexed=null;try{indexed=await generateIndexForDiary(diary,{silent:true});}catch(_){}
     prog.remove();
-    toast("<b>📔 日記、書けたよ。</b><span class='tx'>記録棚の「日記」に置いてあるからね。</span>", ()=>{ openShelf(); shelfTab="dia"; renderShelf(); });
+    toast("<b>📔 日記、書けたよ。</b><span class='tx'>記録棚の「日記」に置いたよ。"+(indexed?"索引カードも作成しました。":"索引はあとから作れます。")+"</span>", ()=>{ openShelf(); shelfTab="dia"; renderShelf(); });
   }catch(e){
     prog.remove();
     alert("日記が書けなかった… "+(e.message||""));
@@ -2803,7 +2924,7 @@ function shuffleArr(a){
 }
 function peekSystem(r, picked){
   const others = picked.filter(p=>p.id!==r.id).map(p=>p.name).join("、");
-  return buildSystem(r) +
+  return buildSystem(r,false) +
     "\n\n【リビング・住人だけの時間】" +
     "\nいまユーザー（"+(state.userName||"ユーザー")+"）は席を外していて、リビングには住人だけがいます。あなたは「"+r.name+"」として、"+others+" とくつろいで雑談しています。" +
     "\n・他の参加者の発言は「名前：内容」の形で届きますが、これは受信の形式です。あなたの返事に「名前：」の形式を絶対に含めないこと。" +
@@ -3542,6 +3663,34 @@ async function generateIndexForRecord(rec,opts){
     saveState(); return card;
   }finally{indexBusyIds.delete(rec.id);}
 }
+async function generateIndexForDiary(d,opts){
+  opts=opts||{};const existing=indexForSource("diary",d.id);if(existing&&!opts.force)return existing;
+  if(indexBusyIds.has(d.id))return null;
+  const r=roomById(d.roomId);if(!r||!state.keys[r.provider]){if(opts.silent)return null;throw new Error("この住人のAPIキーが入っていないみたい");}
+  if(!ashiatoBudgetOk()){if(opts.silent)return null;throw new Error("今月の利用上限に近いので索引生成を止めたよ");}
+  indexBusyIds.add(d.id);
+  try{
+    const sys="あなたは日記の索引係です。次の日記から、本人が後で探して開くための短い索引カードをJSONだけで作ってください。推測で事実を足さないでください。"+
+      "\n形式：{\"title\":\"80字以内\",\"summary\":\"300字以内\",\"topics\":[\"話題\"],\"people\":[\"人物\"],\"keywords\":[\"検索語\"],\"mood\":\"短い雰囲気\",\"importance\":3}。Markdownや前置きは禁止。";
+    const raw=await chat(r,sys,[{role:"user",content:"日付："+dateKey(d.createdAt)+"\n住人："+d.roomName+"\n\n"+String(d.body||"").slice(0,18000),images:[]}]);
+    const j=parseIndexJson(raw),now=Date.now(),card=normalizeIndexCard({
+      id:existing?existing.id:uid("idx"),roomId:d.roomId,sourceType:"diary",sourceId:d.id,eventDateFrom:dateKey(d.createdAt),eventDateTo:dateKey(d.createdAt),recordedAt:d.createdAt,
+      title:j.title||dateKey(d.createdAt)+"の日記",summary:j.summary||"",topics:j.topics,people:indexTextArray([r.name,...indexTextArray(j.people,12)],12),keywords:j.keywords,mood:j.mood,importance:j.importance,
+      pinned:existing&&existing.pinned,reviewState:"auto",generatedBy:{provider:r.provider,model:modelOf(r),indexSchemaVersion:INDEX_SCHEMA_VERSION},scope:"private",visibleTo:[],sourceMissing:false,
+      createdAt:existing?existing.createdAt:now,updatedAt:now
+    });
+    if(existing)state.memoryIndex=state.memoryIndex.map(x=>x.id===existing.id?card:x);else state.memoryIndex.push(card);
+    saveState();return card;
+  }finally{indexBusyIds.delete(d.id);}
+}
+async function generateOneDiaryIndex(d){
+  if(sending){alert("いま別の文章を作っているみたい。少し待ってね。");return;}
+  sending=true;const sb=document.getElementById("sendBtn");if(sb)sb.disabled=true;
+  const prog=toast("<b>🔖 日記の索引を作ってるよ…</b><span class='tx'>本文は変えず、戻るための札だけ作成中。</span>",null,0);
+  try{const card=await generateIndexForDiary(d);prog.remove();toast("<b>🔖 日記の索引を置いたよ。</b><span class='tx'>"+esc(card.title)+"</span>");renderShelf();}
+  catch(e){prog.remove();alert("日記の索引を作れなかった… "+(e.message||""));}
+  sending=false;if(sb)sb.disabled=false;
+}
 async function generateOneIndex(rec){
   if(sending){alert("いま別の文章を作っているみたい。少し待ってね。");return;}
   sending=true;const sb=document.getElementById("sendBtn");if(sb)sb.disabled=true;
@@ -3614,6 +3763,39 @@ async function generateRecord(){
 }
 
 /* ════════ 記録棚 ════════ */
+function textHash(text){
+  let h=2166136261;for(let i=0;i<String(text||"").length;i++){h^=String(text).charCodeAt(i);h=Math.imul(h,16777619);}return (h>>>0).toString(16).padStart(8,"0");
+}
+function documentChunks(doc){
+  const target=3500,overlap=300,parts=String(doc.body||"").replace(/\r\n/g,"\n").split(/\n{2,}/),out=[];let buf="",start=0;
+  const push=()=>{const text=buf.trim();if(!text||out.length&&text.length<=overlap){buf="";return;}out.push({id:doc.id+"_ch"+out.length,documentId:doc.id,chunkIndex:out.length,text:text,startOffset:start,endOffset:start+text.length,keywords:indexTextArray((doc.title+" "+text.slice(0,500)).split(/[\s、。・「」]+/).filter(x=>x.length>=2),16),createdAt:Date.now()});start=Math.max(0,start+text.length-overlap);buf=text.slice(-overlap);};
+  parts.forEach(p=>{if(buf&&buf.length+p.length+2>target)push();buf+=(buf?"\n\n":"")+p;if(buf.length>target*1.6)push();});push();return out;
+}
+async function createChunksForDocument(doc){
+  const made=documentChunks(doc);chunksCache=chunksCache.filter(x=>x.documentId!==doc.id).concat(made);await idbReplaceStore("chunks",chunksCache);doc.indexStatus=indexForSource("document",doc.id)?"indexed_chunked":"chunked";await idbSet(doc.id,doc,"documents");renderShelf();return made;
+}
+function createDocumentIndex(doc){
+  const existing=indexForSource("document",doc.id),now=Date.now();
+  const card=normalizeIndexCard({id:existing?existing.id:uid("idx"),roomId:doc.roomId||"",sourceType:"document",sourceId:doc.id,recordedAt:doc.createdAt||doc.importedAt||now,title:doc.title||doc.sourceName||"原本",summary:String(doc.body||"").replace(/\s+/g," ").slice(0,400),topics:[],people:[],keywords:indexTextArray((doc.title+" "+String(doc.body||"").slice(0,700)).split(/[\s、。・「」]+/).filter(x=>x.length>=2),16),mood:"",importance:3,pinned:false,reviewState:"auto",generatedBy:{provider:"local",model:"metadata",indexSchemaVersion:INDEX_SCHEMA_VERSION},scope:doc.roomId?"private":"household",visibleTo:[],sourceMissing:false,createdAt:existing?existing.createdAt:now,updatedAt:now});
+  if(existing)state.memoryIndex=state.memoryIndex.map(x=>x.id===existing.id?card:x);else state.memoryIndex.push(card);doc.indexStatus=chunksCache.some(x=>x.documentId===doc.id)?"indexed_chunked":"indexed";idbSet(doc.id,doc,"documents");saveState();return card;
+}
+async function importArchiveFiles(fileList,mode,roomId){
+  const files=Array.from(fileList||[]).filter(f=>/\.(txt|md)$/i.test(f.name));if(!files.length){alert(".txt または .md を選んでね。");return;}
+  for(const f of files){
+    const body=await f.text(),now=Date.now(),hash=textHash(body),same=documentsCache.find(d=>d.hash===hash&&d.charCount===body.length);
+    if(same){toast("<b>📚 同じ原本はもう棚にあるよ。</b><span class='tx'>"+esc(f.name)+"</span>");continue;}
+    const doc={id:uid("doc"),roomId:roomId||"",convoId:"",type:/\.md$/i.test(f.name)?"markdown":"text",title:f.name.replace(/\.(txt|md)$/i,""),body:body,createdAt:now,importedAt:now,charCount:body.length,hash:hash,sourceName:f.name,indexStatus:"saved"};
+    documentsCache.push(doc);await idbSet(doc.id,doc,"documents");
+    if(mode==="index"||mode==="chunk_index")createDocumentIndex(doc);
+    if(mode==="chunk_index")await createChunksForDocument(doc);
+  }
+  saveState();renderShelf();toast("<b>📚 原本棚へしまったよ。</b><span class='tx'>通常の会話へ全文は持ち込みません。</span>");
+}
+async function removeArchiveDocument(doc){
+  const relatedIndex=(state.memoryIndex||[]).filter(x=>x.sourceType==="document"&&x.sourceId===doc.id).length,relatedChunks=chunksCache.filter(x=>x.documentId===doc.id).length;
+  if(!confirm("原本「"+doc.title+"」を削除するよ。関連する索引 "+relatedIndex+"件・チャンク "+relatedChunks+"件は履歴確認のため残し、出典なしとして扱います。いい？"))return;
+  await idbDelete(doc.id,"documents");documentsCache=documentsCache.filter(x=>x.id!==doc.id);(state.memoryIndex||[]).forEach(x=>{if(x.sourceType==="document"&&x.sourceId===doc.id)x.sourceMissing=true;});saveState();renderShelf();
+}
 function openShelf(){
   document.getElementById("shelfBg").classList.add("show");
   document.getElementById("shelf").classList.add("show");
@@ -3639,7 +3821,7 @@ function renderShelf(){
   h.textContent = "📚 記録棚" + (r ? "（"+r.name+"）" : "");
   box.appendChild(h);
   const tabs = document.createElement("div"); tabs.className = "shelftabs";
-  [["rec","📖 記録"],["index","🔖 索引"],["dia","📔 日記"],["note","📝 メモ"],["house","🏠 家の記憶"],["emo","🫙 瓶詰め"],["rem","⏰ 予約"],["cal","🗓 カレンダー"]].forEach(([k,label])=>{
+  [["rec","📖 記録"],["index","🔖 索引"],["archive","📚 原本棚"],["dia","📔 日記"],["note","📝 メモ"],["house","🏠 家の記憶"],["emo","🫙 瓶詰め"],["rem","⏰ 予約"],["cal","🗓 カレンダー"]].forEach(([k,label])=>{
     const b = el("button", label);
     if(shelfTab===k) b.className = "on";
     b.onclick = ()=>{ shelfTab = k; renderShelf(); };
@@ -3711,13 +3893,30 @@ function renderShelf(){
       if(src){const sb=el("button","原本");sb.className="mini";sb.style.width="auto";const pre=document.createElement("pre");pre.textContent=src.text;pre.style.display="none";item.insertBefore(pre,btns);sb.onclick=()=>{const show=pre.style.display==="none";pre.style.display=show?"block":"none";sb.textContent=show?"原本を閉じる":"原本";};btns.insertBefore(sb,btns.lastChild);}
     });
   }
+  if(shelfTab==="archive"){
+    const hint=el("div","大きな原本を地下書庫へ保管する棚。読み込んだだけではAIへ全文を送りません。");hint.className="hint";box.appendChild(hint);
+    const controls=document.createElement("div");controls.className="row";controls.style.margin="10px 0";
+    const mode=document.createElement("select");[["save","保存だけ"],["index","保存＋索引"],["chunk_index","保存＋チャンク＋索引"]].forEach(([v,t])=>{const o=document.createElement("option");o.value=v;o.textContent=t;mode.appendChild(o);});
+    const pick=document.createElement("input");pick.type="file";pick.accept=".txt,.md,text/plain,text/markdown";pick.multiple=true;pick.style.display="none";pick.onchange=async()=>{await importArchiveFiles(pick.files,mode.value,r?r.id:"");pick.value="";};
+    const add=el("button","原本を読み込む");add.className="smallbtn";add.onclick=()=>pick.click();controls.append(mode,add,pick);box.appendChild(controls);
+    const docs=documentsCache.filter(d=>!r||!d.roomId||d.roomId===r.id).sort((a,b)=>b.importedAt-a.importedAt);
+    if(!docs.length){const p=el("div","原本棚はまだ空だよ。txtかmdを、そのまま静かに保管できます。");p.className="hint";box.appendChild(p);}
+    docs.forEach(doc=>{
+      const count=chunksCache.filter(x=>x.documentId===doc.id).length,item=addItem(doc.title,(doc.roomId?(roomById(doc.roomId)?.name+"　"):"")+doc.charCount.toLocaleString()+"字　チャンク "+count+"件　"+dateStr(doc.importedAt),doc.body,null,()=>download(doc.sourceName||doc.title+".txt",doc.body));
+      const btns=item.querySelector(".rbtns");
+      const idx=el("button",indexForSource("document",doc.id)?"🔖 索引あり":"🔖 索引");idx.className="mini";idx.style.width="auto";idx.onclick=()=>{createDocumentIndex(doc);renderShelf();};btns.appendChild(idx);
+      const ch=el("button","✂ チャンク");ch.className="mini";ch.style.width="auto";ch.onclick=()=>createChunksForDocument(doc);btns.appendChild(ch);
+      const del=el("button","🗑");del.className="mini";del.onclick=()=>removeArchiveDocument(doc);btns.appendChild(del);
+    });
+  }
   if(shelfTab==="dia"){
     items = byRoom(state.diaries);
     if(!items.length){ const p=el("div","まだ日記がないよ。サイドバーの「📔 日記を書いてもらう」からどうぞ。"); p.className="hint"; box.appendChild(p); }
     items.forEach(d=>{
-      addItem(dateStr(d.createdAt)+" の日記", d.roomName+"　（"+d.convoTitle+"）", d.body,
+      const item=addItem(dateStr(d.createdAt)+" の日記", d.roomName+"　（"+d.convoTitle+"）", d.body,
         ()=>{ state.diaries = state.diaries.filter(x=>x.id!==d.id); },
         ()=>download("日記_"+d.roomName+"_"+stamp()+".txt", "■ "+d.roomName+"の日記　"+dateStr(d.createdAt)+"\n\n"+d.body+"\n"));
+      const btns=item.querySelector(".rbtns"),card=indexForSource("diary",d.id),ib=el("button",card?"🔖 索引あり":"🔖 索引を作る");ib.className="mini";ib.style.width="auto";ib.onclick=()=>{if(card){shelfTab="index";renderShelf();}else generateOneDiaryIndex(d);};btns.insertBefore(ib,btns.lastChild);
     });
     if(items.length){
       const allb = el("button","💾 日記をぜんぶ .txt で書き出す"); allb.className="wide-btn gold";
@@ -4482,10 +4681,16 @@ function uiLabels(){
 }
 
 /* ════════ バックアップ ════════ */
-function exportJson(){
+async function exportJson(){
+  if(_saveTimer){clearTimeout(_saveTimer);await _writeState();}
   const copy = JSON.parse(JSON.stringify(state));
   copy.keys = {openai:"", gemini:"", anthropic:"", openrouter:""};
-  const backup={formatVersion:BACKUP_FORMAT_VERSION,appVersion:APP_VERSION,dbVersion:DB_VERSION,exportedAt:new Date().toISOString(),state:copy};
+  const stores={
+    memory_index:await idbGetAll("memory_index"),
+    documents:await idbGetAll("documents"),
+    chunks:await idbGetAll("chunks")
+  };
+  const backup={formatVersion:BACKUP_FORMAT_VERSION,appVersion:APP_VERSION,dbVersion:DB_VERSION,exportedAt:new Date().toISOString(),state:copy,stores:stores};
   download("fukafuka_backup_v"+BACKUP_FORMAT_VERSION+"_"+stamp()+".json", JSON.stringify(backup), "application/json");
 }
 function validateImportedState(s){
@@ -4499,6 +4704,22 @@ function validateImportedState(s){
   });
   ["records","diaries","notes","emotions","houseMemory","memoryIndex"].forEach(k=>{if(!Array.isArray(s[k]))throw new Error(k+" の形が違うみたい");});
   return true;
+}
+function validateImportedStores(stores){
+  stores=stores||{};["memory_index","documents","chunks"].forEach(k=>{if(stores[k]!==undefined&&!Array.isArray(stores[k]))throw new Error(k+" Storeの形が違うみたい");});
+  const docs=new Set((stores.documents||[]).map(x=>x&&x.id).filter(Boolean));
+  (stores.chunks||[]).forEach(ch=>{if(!ch||!ch.id||!ch.documentId)throw new Error("チャンクの参照情報が壊れているみたい");if(!docs.has(ch.documentId))throw new Error("原本が見つからないチャンクがあるみたい");});
+  (stores.documents||[]).forEach(d=>{if(!d||!d.id||typeof d.body!=="string")throw new Error("原本棚のデータが壊れているみたい");});
+  (stores.memory_index||[]).forEach(card=>{if(!normalizeIndexCard(card))throw new Error("索引Storeのデータが壊れているみたい");});
+  return true;
+}
+function persistFullBackup(candidate,stores){
+  return idbOpen().then(db=>new Promise((res,rej)=>{
+    const names=["kv","documents","memory_index","chunks"],tx=db.transaction(names,"readwrite");
+    tx.objectStore("kv").put(JSON.stringify(candidate),KEY);
+    ["documents","memory_index","chunks"].forEach(name=>{const st=tx.objectStore(name);st.clear();(stores[name]||[]).forEach(item=>{if(item&&item.id)st.put(item,item.id);});});
+    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error||new Error("復元が中断された"));
+  }));
 }
 async function persistImportedState(candidate){
   const raw=JSON.stringify(candidate);
@@ -4515,12 +4736,16 @@ function importJson(ev){
       const rawState=data&&data.state?data.state:data;
       const candidate=migrate(JSON.parse(JSON.stringify(rawState)));
       validateImportedState(candidate);
+      const stores=data&&data.stores?JSON.parse(JSON.stringify(data.stores)):{memory_index:candidate.memoryIndex||[],documents:[],chunks:[]};
+      validateImportedStores(stores);
       if(!confirm("ファイルの確認ができたよ。いまのお部屋と会話を、このバックアップの内容に置き換えるね。いい？")) return;
       const keys = state.keys;
       const hasKeys = candidate.keys.openai||candidate.keys.gemini||candidate.keys.anthropic||candidate.keys.openrouter;
       if(!hasKeys) candidate.keys = keys;
-      await persistImportedState(candidate);
-      state = candidate; saveState(); goHome();
+      candidate.memoryIndex=(stores.memory_index||candidate.memoryIndex||[]).map(normalizeIndexCard).filter(Boolean);
+      stores.memory_index=candidate.memoryIndex;
+      await persistFullBackup(candidate,stores);
+      state = candidate;documentsCache=stores.documents||[];chunksCache=stores.chunks||[];goHome();renderHome();
       alert("読み込み完了！おかえり。");
     }catch(e){ alert("読み込めなかった…："+e.message); }
   };
